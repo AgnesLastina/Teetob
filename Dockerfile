@@ -1,21 +1,18 @@
 FROM python:3.11-slim
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    TEMP_DIR=/tmp/tiktok-bot
+# Устанавливаем ffmpeg на уровне системы
+RUN apt-get update && \
+    apt-get install -y ffmpeg && \
+    rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# ffmpeg нужен для обработки видео и извлечения аудио
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
+# Копируем зависимости и устанавливаем их
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY bot.py .
+# Копируем остальной код
+COPY . .
 
-RUN mkdir -p ${TEMP_DIR}
-
+# Запускаем бота (убедитесь, что файл называется bot.py)
 CMD ["python", "bot.py"]
