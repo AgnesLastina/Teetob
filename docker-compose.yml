@@ -1,0 +1,17 @@
+services:
+  tiktok-bot:
+    build: .
+    container_name: tiktok-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - tiktok_bot_tmp:/tmp/tiktok-bot
+    # Опционально: ограничение ресурсов
+    # deploy:
+    #   resources:
+    #     limits:
+    #       memory: 1g
+
+volumes:
+  tiktok_bot_tmp:
