@@ -9,7 +9,6 @@ env/
 # Env
 .env
 .env.*
-!.env.example
 
 # Tmp
 *.mp4
@@ -25,4 +24,3 @@ env/
 Thumbs.db
 
 .env*
-!.env.example
