@@ -6,6 +6,7 @@ import asyncio
 import logging
 import shutil
 import json
+import httpx
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 from telegram.ext import (
@@ -25,22 +26,19 @@ TEMP_DIR = os.getenv("TEMP_DIR", tempfile.gettempdir())
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN not set")
 
-TIKTOK_REGEX = re.compile(
-    r"(https?://(?:www\.|vm\.|vt\.)?tiktok\.com/[^\s]+)"
-)
+TIKTOK_REGEX = re.compile(r"(https?://(?:www\.|vm\.|vt\.)?tiktok\.com/[^\s]+)")
 
-# ================= Глобальная очередь =================
+# ================= Очередь =================
 
 request_queue: asyncio.Queue = asyncio.Queue()
 worker_task: asyncio.Task | None = None
 
 
-async def queue_worker(app: Application):
-    """Единственный воркер: обрабатывает запросы строго по очереди."""
+async def queue_worker():
     while True:
         job = await request_queue.get()
         try:
-            await job(app)
+            await job()
         except Exception as e:
             logger.exception("Queue job failed: %s", e)
         finally:
@@ -48,15 +46,14 @@ async def queue_worker(app: Application):
 
 
 def enqueue(coro_func, *args):
-    """Кладёт задачу в очередь. Возвращает Future, чтобы можно было дождаться."""
     loop = asyncio.get_running_loop()
     fut = loop.create_future()
 
-    async def wrapper(app):
+    async def wrapper():
         try:
-            result = await coro_func(*args)
+            res = await coro_func(*args)
             if not fut.done():
-                fut.set_result(result)
+                fut.set_result(res)
         except Exception as e:
             if not fut.done():
                 fut.set_exception(e)
@@ -72,11 +69,6 @@ def extract_url(text: str) -> str | None:
     return m.group(0) if m else None
 
 
-def is_photo_post(url: str) -> bool:
-    """Фото-пост TikTok: ссылка содержит /photo/."""
-    return "/photo/" in url
-
-
 def run_cmd(cmd: list[str], timeout: int = 300) -> tuple[bool, str]:
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -86,6 +78,27 @@ def run_cmd(cmd: list[str], timeout: int = 300) -> tuple[bool, str]:
     except Exception as e:
         logger.exception("CMD EXCEPTION: %s", e)
         return False, str(e)
+
+
+def detect_post_type(url: str) -> str:
+    """Определяет тип поста через yt-dlp --dump-json."""
+    r = subprocess.run(
+        ["yt-dlp", "--dump-json", "--no-warnings", "--no-playlist", url],
+        capture_output=True, text=True, timeout=60
+    )
+    if r.returncode != 0:
+        return "unknown"
+    try:
+        info = json.loads(r.stdout)
+    except Exception:
+        return "unknown"
+
+    if info.get("_type") == "playlist" and info.get("entries"):
+        return "photo"
+
+    formats = info.get("formats", [])
+    has_video = any(f.get("vcodec") not in (None, "none") for f in formats)
+    return "video" if has_video else "photo"
 
 
 def download_video(url: str, out: str) -> bool:
@@ -103,9 +116,7 @@ def download_video(url: str, out: str) -> bool:
         "best", "worst",
     ]
     for fmt in formats:
-        ok, _ = run_cmd(
-            common + ["-f", fmt, "--merge-output-format", "mp4", "-o", base_out, url]
-        )
+        ok, _ = run_cmd(common + ["-f", fmt, "--merge-output-format", "mp4", "-o", base_out, url])
         if ok:
             if os.path.exists(out) and os.path.getsize(out) > 0:
                 return True
@@ -117,35 +128,38 @@ def download_video(url: str, out: str) -> bool:
     return False
 
 
-def download_photos(url: str, out_dir: str) -> list[str]:
-    """
-    Скачивание фото/слайдшоу TikTok.
-    Возвращает список путей к изображениям (в порядке слайдов).
-    """
+async def download_photos_tikwm(url: str, out_dir: str) -> list[str]:
+    """Скачивание фото-поста через tikwm API."""
     os.makedirs(out_dir, exist_ok=True)
-    base_out = os.path.join(out_dir, "%(playlist_index)s.%(ext)s")
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            r = await client.post("https://www.tikwm.com/api/", data={"url": url, "hd": "1"})
+            data = r.json()
+    except Exception as e:
+        logger.warning("tikwm request failed: %s", e)
+        return []
 
-    # yt-dlp умеет скачивать фото-посты TikTok как изображения
-    ok, _ = run_cmd([
-        "yt-dlp",
-        "--no-playlist", "--no-warnings",
-        "--referer", "https://www.tiktok.com/",
-        "--add-header",
-        "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
-        "--socket-timeout", "30",
-        "-o", base_out,
-        url,
-    ])
+    if data.get("code") != 0:
+        logger.warning("tikwm error: %s", data.get("msg"))
+        return []
 
-    photos = []
-    if os.path.isdir(out_dir):
-        for f in sorted(os.listdir(out_dir)):
-            full = os.path.join(out_dir, f)
-            if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp")) and os.path.getsize(full) > 0:
-                photos.append(full)
+    images = data.get("data", {}).get("images", [])
+    if not images:
+        images = data.get("data", {}).get("image_post_info", {}).get("images", [])
 
-    return photos
+    paths = []
+    async with httpx.AsyncClient(timeout=60) as client:
+        for i, img_url in enumerate(images):
+            try:
+                resp = await client.get(img_url)
+                if resp.status_code == 200 and resp.content:
+                    path = os.path.join(out_dir, f"{i+1:02d}.jpg")
+                    with open(path, "wb") as f:
+                        f.write(resp.content)
+                    paths.append(path)
+            except Exception as e:
+                logger.warning("image download failed: %s", e)
+    return paths
 
 
 def process_format(inp: str, out: str, fmt: str) -> bool:
@@ -205,10 +219,9 @@ def download_track_multi(title: str, artist: str, out_path: str) -> bool:
         ok, _ = run_cmd([
             "yt-dlp", "--no-playlist", "--no-warnings",
             "--socket-timeout", "30", "--retries", "2",
-            "-f", "bestaudio/best",
-            "-x", "--audio-format", "mp3", "--audio-quality", "0",
-            "--embed-metadata", "-o", base_out,
-            f"{prefix}{q}",
+            "-f", "bestaudio/best", "-x", "--audio-format", "mp3",
+            "--audio-quality", "0", "--embed-metadata",
+            "-o", base_out, f"{prefix}{q}",
         ], timeout=120)
         if ok and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
             logger.info("Track via yt-dlp: %s%s", prefix, q)
@@ -307,9 +320,11 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("Отправь ссылку на TikTok.")
         return
 
-    # Фото-пост — сразу ставим в очередь на скачивание фото
-    if is_photo_post(url):
-        msg = await update.message.reply_text("🖼 Фото-пост обнаружен. Добавляю в очередь...")
+    msg = await update.message.reply_text("🔍 Определяю тип поста...")
+    post_type = await asyncio.to_thread(detect_post_type, url)
+
+    if post_type == "photo":
+        await msg.edit_text("🖼 Фото-пост обнаружен. Добавляю в очередь...")
         fut = enqueue(process_photo_post, update, ctx, url, msg)
         try:
             await fut
@@ -318,7 +333,7 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await msg.edit_text("❌ Ошибка при скачивании фото.")
         return
 
-    # Видео — показываем выбор формата
+    await msg.edit_text("🎬 Видео обнаружено. Выбери формат:")
     ctx.user_data["url"] = url
     kb = [[
         InlineKeyboardButton("9:16", callback_data="fmt_9:16"),
@@ -330,13 +345,12 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def process_photo_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE,
                               url: str, status_msg):
-    """Скачивание фото-поста (выполняется в очереди)."""
     vid = str(abs(hash(url)))
     out_dir = os.path.join(TEMP_DIR, f"{vid}_photos")
     _clean_dir(out_dir)
 
     await status_msg.edit_text("⏳ Скачиваю фото...")
-    photos = await asyncio.to_thread(download_photos, url, out_dir)
+    photos = await download_photos_tikwm(url, out_dir)
 
     if not photos:
         _clean_dir(out_dir)
@@ -347,7 +361,6 @@ async def process_photo_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE,
 
     await status_msg.edit_text(f"📤 Отправляю {len(photos)} фото...")
 
-    # Отправляем альбомом (до 10 фото за раз)
     try:
         if len(photos) <= 10:
             media = [InputMediaPhoto(open(p, "rb")) for p in photos]
@@ -359,7 +372,6 @@ async def process_photo_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE,
                 await update.message.reply_media_group(media=media)
     except Exception as e:
         logger.exception("send photos failed: %s", e)
-        # fallback: отправляем по одному
         for p in photos:
             try:
                 with open(p, "rb") as f:
@@ -395,13 +407,11 @@ async def handle_format(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def process_video(update: Update, ctx: ContextTypes.DEFAULT_TYPE,
                         url: str, fmt: str, status_msg):
-    """Скачивание и обработка видео (выполняется в очереди)."""
     vid = str(abs(hash(url + fmt)))
     raw = os.path.join(TEMP_DIR, f"{vid}_raw.mp4")
     final = os.path.join(TEMP_DIR, f"{vid}_final.mp4")
 
     await status_msg.edit_text(f"⏳ Скачиваю видео ({fmt})...")
-
     if not await asyncio.to_thread(download_video, url, raw):
         cleanup(raw)
         await status_msg.edit_text("❌ Не удалось скачать видео.")
@@ -550,7 +560,7 @@ async def handle_download_original(update: Update, ctx: ContextTypes.DEFAULT_TYP
 
 async def post_init(app: Application):
     global worker_task
-    worker_task = asyncio.create_task(queue_worker(app))
+    worker_task = asyncio.create_task(queue_worker())
     logger.info("Queue worker started.")
 
 
