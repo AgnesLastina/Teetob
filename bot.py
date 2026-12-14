@@ -12,7 +12,10 @@ from telegram.ext import (
 )
 from shazamio import Shazam
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
 logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
@@ -21,34 +24,64 @@ if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN not set")
 
 TIKTOK_REGEX = re.compile(
-    r"(https?://(?:www\.)?(?:tiktok\.com|vt\.tiktok\.com|vm\.tiktok\.com)/[^\s]+)"
+    r"(https?://(?:www\.|vm\.|vt\.)?tiktok\.com/[^\s]+|https?://vt\.tiktok\.com/[^\s]+)"
 )
+
+# ================= Утилиты =================
 
 def extract_url(text: str) -> str | None:
     m = TIKTOK_REGEX.search(text)
     return m.group(0) if m else None
 
-def download_video(url: str, out: str) -> bool:
+
+def run_cmd(cmd: list[str], timeout: int = 300) -> tuple[bool, str]:
+    """Запуск внешней команды с логом ошибок."""
     try:
-        r = subprocess.run(
-            [
-                "yt-dlp", "--no-playlist", "--no-warnings",
-                "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-                "--merge-output-format", "mp4",
-                "-o", out, url,
-            ],
-            capture_output=True, text=True, timeout=180,
-        )
-        return r.returncode == 0 and os.path.exists(out)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if r.returncode != 0:
+            logger.error("CMD FAILED: %s\nSTDERR: %s", " ".join(cmd), r.stderr[-1000:])
+        return r.returncode == 0, r.stderr
     except Exception as e:
-        logger.exception("download failed: %s", e)
-        return False
+        logger.exception("CMD EXCEPTION: %s", e)
+        return False, str(e)
+
+
+def download_video(url: str, out: str) -> bool:
+    """Скачивание видео TikTok с обходом блокировок."""
+    base_out = os.path.splitext(out)[0] + ".%(ext)s"
+    common = [
+        "yt-dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "--referer", "https://www.tiktok.com/",
+        "--add-header", "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+        "--socket-timeout", "30",
+        "--retries", "3",
+    ]
+    formats = [
+        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "best",
+        "worst",
+    ]
+    for fmt in formats:
+        ok, _ = run_cmd(common + ["-f", fmt, "--merge-output-format", "mp4", "-o", base_out, url])
+        if ok:
+            if os.path.exists(out) and os.path.getsize(out) > 0:
+                return True
+            # yt-dlp мог сохранить с другим расширением
+            for ext in ("mp4", "webm", "mkv"):
+                candidate = os.path.splitext(out)[0] + f".{ext}"
+                if os.path.exists(candidate) and os.path.getsize(candidate) > 0:
+                    os.replace(candidate, out)
+                    return True
+    return False
+
 
 def process_format(inp: str, out: str, fmt: str) -> bool:
     if fmt == "original":
         try:
             subprocess.run(["cp", inp, out], check=True, timeout=30)
-            return True
+            return os.path.exists(out) and os.path.getsize(out) > 0
         except Exception:
             return False
 
@@ -61,55 +94,51 @@ def process_format(inp: str, out: str, fmt: str) -> bool:
     else:
         return False
 
-    try:
-        r = subprocess.run(
-            [
-                "ffmpeg", "-y", "-i", inp, "-vf", vf,
-                "-c:v", "libx264", "-preset", "fast", "-crf", "23",
-                "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out,
-            ],
-            capture_output=True, text=True, timeout=300,
-        )
-        return r.returncode == 0 and os.path.exists(out)
-    except Exception as e:
-        logger.exception("format failed: %s", e)
-        return False
+    ok, _ = run_cmd([
+        "ffmpeg", "-y", "-i", inp, "-vf", vf,
+        "-c:v", "libx264", "-preset", "fast", "-crf", "23",
+        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out,
+    ])
+    return ok and os.path.exists(out) and os.path.getsize(out) > 0
+
 
 def extract_audio(video: str, audio: str) -> bool:
-    try:
-        r = subprocess.run(
-            ["ffmpeg", "-y", "-i", video, "-vn",
-             "-acodec", "libmp3lame", "-q:a", "2", audio],
-            capture_output=True, text=True, timeout=180,
-        )
-        return r.returncode == 0 and os.path.exists(audio)
-    except Exception:
-        return False
+    ok, _ = run_cmd([
+        "ffmpeg", "-y", "-i", video, "-vn",
+        "-acodec", "libmp3lame", "-q:a", "2", audio,
+    ])
+    return ok and os.path.exists(audio) and os.path.getsize(audio) > 0
+
 
 def download_track(title: str, artist: str, out_path: str) -> bool:
-    """Ищет и скачивает оригинал песни через yt-dlp (YouTube -> SoundCloud)"""
-    query = f"{title} {artist} audio"
-    # Убираем старое расширение для шаблона
+    """Скачивание оригинального трека через несколько поисковых стратегий."""
     base_out = os.path.splitext(out_path)[0] + ".%(ext)s"
+    queries = [
+        ("ytsearch1:", f"{title} {artist}"),
+        ("ytsearch1:", f"{artist} {title}"),
+        ("ytsearch1:", f"{title} {artist} audio"),
+        ("ytmsearch1:", f"{title} {artist}"),
+        ("ytmsearch1:", f"{artist} {title}"),
+        ("scsearch1:", f"{title} {artist}"),
+    ]
 
-    for source in ("ytsearch1:", "scsearch1:"):
-        try:
-            r = subprocess.run(
-                [
-                    "yt-dlp", "--no-playlist", "--no-warnings",
-                    "-f", "bestaudio/best",
-                    "-x", "--audio-format", "mp3", "--audio-quality", "0",
-                    "--embed-metadata",
-                    "-o", base_out,
-                    f"{source}{query}",
-                ],
-                capture_output=True, text=True, timeout=180,
-            )
-            if r.returncode == 0 and os.path.exists(out_path):
-                return True
-        except Exception as e:
-            logger.warning("download_track %s failed: %s", source, e)
+    for prefix, q in queries:
+        ok, _ = run_cmd([
+            "yt-dlp",
+            "--no-playlist", "--no-warnings",
+            "--socket-timeout", "30", "--retries", "2",
+            "-f", "bestaudio/best",
+            "-x", "--audio-format", "mp3", "--audio-quality", "0",
+            "--embed-metadata",
+            "-o", base_out,
+            f"{prefix}{q}",
+        ])
+        if ok and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+            logger.info("Track downloaded via %s%s", prefix, q)
+            return True
+        logger.warning("Track search failed: %s%s", prefix, q)
     return False
+
 
 def cleanup(*paths):
     for p in paths:
@@ -118,6 +147,7 @@ def cleanup(*paths):
                 os.remove(p)
         except OSError:
             pass
+
 
 async def recognize_song(audio_path: str) -> dict | None:
     try:
@@ -135,13 +165,16 @@ async def recognize_song(audio_path: str) -> dict | None:
         logger.warning("shazam failed: %s", e)
         return None
 
-# ========== Обработчики ==========
+
+# ================= Обработчики =================
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "👋 Отправь ссылку на TikTok.\n"
-        "Выбери формат: 9:16 / 1:1 / оригинал."
+        "Выбери формат: 9:16 / 1:1 / оригинал.\n"
+        "Под видео — «🎵 Скачать аудио», затем «🔍 Найти песню» и «⬇️ Скачать оригинал»."
     )
+
 
 async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     url = extract_url(update.message.text or "")
@@ -158,6 +191,7 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ]]
     await update.message.reply_text("Выбери формат:", reply_markup=InlineKeyboardMarkup(kb))
 
+
 async def handle_format(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
@@ -169,34 +203,42 @@ async def handle_format(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     fmt = q.data.replace("fmt_", "")
     await q.edit_message_text(f"⏳ Скачиваю ({fmt})...")
 
-    vid = str(abs(hash(url)))
+    vid = str(abs(hash(url + fmt)))
     raw = os.path.join(TEMP_DIR, f"{vid}_raw.mp4")
     final = os.path.join(TEMP_DIR, f"{vid}_final.mp4")
 
     if not await asyncio.to_thread(download_video, url, raw):
         cleanup(raw)
-        await q.edit_message_text("❌ Не удалось скачать.")
+        await q.edit_message_text("❌ Не удалось скачать видео. Возможно, TikTok ограничил доступ.")
         return
 
     if not await asyncio.to_thread(process_format, raw, final, fmt):
         cleanup(raw, final)
-        await q.edit_message_text("❌ Ошибка обработки.")
+        await q.edit_message_text("❌ Ошибка обработки видео.")
         return
 
     ctx.user_data["vid"] = vid
     kb = [[InlineKeyboardButton("🎵 Скачать аудио", callback_data=f"audio_{vid}")]]
-    with open(final, "rb") as f:
-        await q.message.reply_video(
-            video=f,
-            caption=f"✅ Готово ({fmt})",
-            reply_markup=InlineKeyboardMarkup(kb),
-            supports_streaming=True,
-        )
+    try:
+        with open(final, "rb") as f:
+            await q.message.reply_video(
+                video=f,
+                caption=f"✅ Готово ({fmt})",
+                reply_markup=InlineKeyboardMarkup(kb),
+                supports_streaming=True,
+            )
+    except Exception as e:
+        logger.exception("send video failed: %s", e)
+        await q.edit_message_text("❌ Не удалось отправить видео (возможно, >50 МБ).")
+        cleanup(raw, final)
+        return
+
     cleanup(raw)
     try:
         await q.delete_message()
     except Exception:
         pass
+
 
 async def handle_audio(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -214,20 +256,27 @@ async def handle_audio(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg = await q.message.reply_text("⏳ Извлекаю аудио...")
 
     if not await asyncio.to_thread(extract_audio, final, audio):
-        await msg.edit_text("❌ Ошибка извлечения.")
+        await msg.edit_text("❌ Ошибка извлечения аудио.")
         return
 
     kb = [[InlineKeyboardButton("🔍 Найти песню", callback_data=f"find_{vid}")]]
-    with open(audio, "rb") as f:
-        await q.message.reply_audio(
-            audio=f,
-            caption="🎵 Аудио из видео",
-            reply_markup=InlineKeyboardMarkup(kb),
-        )
+    try:
+        with open(audio, "rb") as f:
+            await q.message.reply_audio(
+                audio=f,
+                caption="🎵 Аудио из видео",
+                reply_markup=InlineKeyboardMarkup(kb),
+            )
+    except Exception as e:
+        logger.exception("send audio failed: %s", e)
+        await msg.edit_text("❌ Не удалось отправить аудио.")
+        return
+
     try:
         await msg.delete()
     except Exception:
         pass
+
 
 async def handle_find(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -252,17 +301,14 @@ async def handle_find(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     title = result["title"]
     artist = result["artist"]
-
     text = f"🎵 <b>{title}</b>\n👤 {artist}"
 
-    # Кнопка с названием песни — при нажатии скачивает трек!
-    kb = [
-        [InlineKeyboardButton(f"⬇️ {title} — {artist}", callback_data=f"dl_{vid}")],
-    ]
+    kb = [[InlineKeyboardButton(f"⬇️ {title} — {artist}", callback_data=f"dl_{vid}")]]
     if result.get("shazam_url"):
-        kb.append([InlineKeyboardButton("🔗 Открыть в Shazam", url=result["shazam_url"])])
+        kb.append([InlineKeyboardButton("🔗 Shazam", url=result["shazam_url"])])
 
     await msg.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
 
 async def handle_download_original(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -276,26 +322,36 @@ async def handle_download_original(update: Update, ctx: ContextTypes.DEFAULT_TYP
 
     title = result["title"]
     artist = result["artist"]
-    await q.edit_message_text(f"⏳ Скачиваю оригинал: {title} — {artist}...")
+    await q.edit_message_text(f"⏳ Скачиваю: {title} — {artist}...")
 
     out_path = os.path.join(TEMP_DIR, f"{vid}_orig.mp3")
     ok = await asyncio.to_thread(download_track, title, artist, out_path)
     if not ok:
-        await q.edit_message_text("❌ Не удалось найти и скачать трек.")
+        await q.edit_message_text(
+            "❌ Не удалось найти трек на YouTube/SoundCloud.\n"
+            "Попробуйте позже или отправьте другой фрагмент."
+        )
         return
 
-    with open(out_path, "rb") as f:
-        await q.message.reply_audio(
-            audio=f,
-            caption=f"🎵 {title} — {artist}",
-        )
+    try:
+        with open(out_path, "rb") as f:
+            await q.message.reply_audio(
+                audio=f,
+                caption=f"🎵 {title} — {artist}",
+            )
+    except Exception as e:
+        logger.exception("send track failed: %s", e)
+        await q.edit_message_text("❌ Не удалось отправить трек.")
+        return
+
     cleanup(out_path)
     try:
         await q.delete_message()
     except Exception:
         pass
 
-# ========== Запуск ==========
+
+# ================= Запуск =================
 
 def main():
     os.makedirs(TEMP_DIR, exist_ok=True)
@@ -310,6 +366,7 @@ def main():
 
     logger.info("Bot starting...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
+
 
 if __name__ == "__main__":
     main()
