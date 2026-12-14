@@ -4,7 +4,6 @@ import subprocess
 import tempfile
 import asyncio
 import logging
-import httpx
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -25,16 +24,21 @@ TIKTOK_REGEX = re.compile(
     r"(https?://(?:www\.)?(?:tiktok\.com|vt\.tiktok\.com|vm\.tiktok\.com)/[^\s]+)"
 )
 
+
 def extract_url(text: str) -> str | None:
     m = TIKTOK_REGEX.search(text)
     return m.group(0) if m else None
 
+
 def download_video(url: str, out: str) -> bool:
     try:
         r = subprocess.run(
-            ["yt-dlp", "--no-playlist", "--no-warnings",
-             "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-             "--merge-output-format", "mp4", "-o", out, url],
+            [
+                "yt-dlp", "--no-playlist", "--no-warnings",
+                "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+                "--merge-output-format", "mp4",
+                "-o", out, url,
+            ],
             capture_output=True, text=True, timeout=180,
         )
         return r.returncode == 0 and os.path.exists(out)
@@ -42,31 +46,38 @@ def download_video(url: str, out: str) -> bool:
         logger.exception("download failed: %s", e)
         return False
 
+
 def process_format(inp: str, out: str, fmt: str) -> bool:
-    if fmt == "9:16":
-        vf = "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black"
-    elif fmt == "1:1":
-        vf = "scale=1080:1080:force_original_aspect_ratio=decrease,pad=1080:1080:(ow-iw)/2:(oh-ih)/2:color=black"
-    elif fmt == "original":
-        # 直接复制，不转码
+    if fmt == "original":
         try:
             subprocess.run(["cp", inp, out], check=True, timeout=30)
             return True
         except Exception:
             return False
+
+    if fmt == "9:16":
+        vf = ("scale=1080:1920:force_original_aspect_ratio=decrease,"
+              "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black")
+    elif fmt == "1:1":
+        vf = ("scale=1080:1080:force_original_aspect_ratio=decrease,"
+              "pad=1080:1080:(ow-iw)/2:(oh-ih)/2:color=black")
     else:
         return False
+
     try:
         r = subprocess.run(
-            ["ffmpeg", "-y", "-i", inp, "-vf", vf,
-             "-c:v", "libx264", "-preset", "fast", "-crf", "23",
-             "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out],
+            [
+                "ffmpeg", "-y", "-i", inp, "-vf", vf,
+                "-c:v", "libx264", "-preset", "fast", "-crf", "23",
+                "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out,
+            ],
             capture_output=True, text=True, timeout=300,
         )
         return r.returncode == 0 and os.path.exists(out)
     except Exception as e:
         logger.exception("format failed: %s", e)
         return False
+
 
 def extract_audio(video: str, audio: str) -> bool:
     try:
@@ -79,6 +90,35 @@ def extract_audio(video: str, audio: str) -> bool:
     except Exception:
         return False
 
+
+def download_track(title: str, artist: str, out_dir: str, vid: str) -> str | None:
+    """Скачивает оригинал трека через yt-dlp (YouTube, fallback SoundCloud).
+    Возвращает путь к mp3 или None."""
+    query = f"{title} {artist} audio"
+    out_template = os.path.join(out_dir, f"{vid}_orig.%(ext)s")
+
+    for source in ("ytsearch1:", "scsearch1:"):
+        try:
+            r = subprocess.run(
+                [
+                    "yt-dlp", "--no-playlist", "--no-warnings",
+                    "-f", "bestaudio/best",
+                    "-x", "--audio-format", "mp3", "--audio-quality", "0",
+                    "--embed-metadata",
+                    "-o", out_template,
+                    f"{source}{query}",
+                ],
+                capture_output=True, text=True, timeout=180,
+            )
+            if r.returncode == 0:
+                candidate = os.path.join(out_dir, f"{vid}_orig.mp3")
+                if os.path.exists(candidate):
+                    return candidate
+        except Exception as e:
+            logger.warning("download_track %s failed: %s", source, e)
+    return None
+
+
 def cleanup(*paths):
     for p in paths:
         try:
@@ -87,10 +127,10 @@ def cleanup(*paths):
         except OSError:
             pass
 
-# ========== 音乐识别 ==========
+
+# ========== Распознавание ==========
 
 async def recognize_song(audio_path: str) -> dict | None:
-    """用 Shazam 识别歌曲，返回 {title, artist, cover, shazam_url} 或 None"""
     try:
         shazam = Shazam()
         out = await shazam.recognize(audio_path)
@@ -100,61 +140,39 @@ async def recognize_song(audio_path: str) -> dict | None:
         return {
             "title": t.get("title", "Unknown"),
             "artist": t.get("subtitle", "Unknown"),
-            "cover": t.get("images", {}).get("coverart"),
             "shazam_url": t.get("url"),
         }
     except Exception as e:
-        logger.warning("shazam recognize failed: %s", e)
+        logger.warning("shazam failed: %s", e)
         return None
 
-async def search_similar_tracks(title: str, artist: str, limit: int = 5) -> list[dict]:
-    """通过 iTunes Search API 查找相似/原版曲目"""
-    try:
-        query = f"{title} {artist}".strip()
-        async with httpx.AsyncClient(timeout=15) as client:
-            r = await client.get(
-                "https://itunes.apple.com/search",
-                params={"term": query, "media": "music", "limit": limit},
-            )
-            data = r.json()
-        results = []
-        for item in data.get("results", []):
-            results.append({
-                "title": item.get("trackName", "?"),
-                "artist": item.get("artistName", "?"),
-                "preview": item.get("previewUrl"),
-                "apple_url": item.get("trackViewUrl"),
-            })
-        return results
-    except Exception as e:
-        logger.warning("itunes search failed: %s", e)
-        return []
 
-# ========== 处理器 ==========
+# ========== Обработчики ==========
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "👋 Отправь ссылку на TikTok.\n"
         "Выбери формат: 9:16 / 1:1 / оригинал.\n"
-        "Под видео будет кнопка «🎵 Аудио», а после извлечения — "
-        "«🔍 Найти песню» для распознавания."
+        "Под видео — «🎵 Скачать аудио», затем «🔍 Найти песню», "
+        "затем «⬇️ Скачать оригинал MP3»."
     )
 
+
 async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text or ""
-    url = extract_url(text)
+    url = extract_url(update.message.text or "")
     if not url:
         if update.effective_chat.type == "private":
             await update.message.reply_text("Отправь ссылку на TikTok.")
         return
 
     ctx.user_data["url"] = url
-    kb = [
-        [InlineKeyboardButton("9:16", callback_data="fmt_9:16"),
-         InlineKeyboardButton("1:1", callback_data="fmt_1:1"),
-         InlineKeyboardButton("Оригинал", callback_data="fmt_original")],
-    ]
+    kb = [[
+        InlineKeyboardButton("9:16", callback_data="fmt_9:16"),
+        InlineKeyboardButton("1:1", callback_data="fmt_1:1"),
+        InlineKeyboardButton("Оригинал", callback_data="fmt_original"),
+    ]]
     await update.message.reply_text("Выбери формат:", reply_markup=InlineKeyboardMarkup(kb))
+
 
 async def handle_format(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -182,8 +200,6 @@ async def handle_format(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     ctx.user_data["vid"] = vid
-    ctx.user_data["final"] = final
-
     kb = [[InlineKeyboardButton("🎵 Скачать аудио", callback_data=f"audio_{vid}")]]
     with open(final, "rb") as f:
         await q.message.reply_video(
@@ -197,6 +213,7 @@ async def handle_format(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.delete_message()
     except Exception:
         pass
+
 
 async def handle_audio(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -217,9 +234,6 @@ async def handle_audio(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.edit_text("❌ Ошибка извлечения.")
         return
 
-    ctx.user_data["audio"] = audio
-
-    # 发送音频 + 按钮「Найти песню」
     kb = [[InlineKeyboardButton("🔍 Найти песню", callback_data=f"find_{vid}")]]
     with open(audio, "rb") as f:
         await q.message.reply_audio(
@@ -232,13 +246,13 @@ async def handle_audio(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
 
+
 async def handle_find(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
 
     vid = q.data.replace("find_", "")
     audio = os.path.join(TEMP_DIR, f"{vid}.mp3")
-
     if not os.path.exists(audio):
         await q.answer("Аудио устарело.", show_alert=True)
         return
@@ -248,38 +262,52 @@ async def handle_find(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     result = await recognize_song(audio)
     if not result:
-        await msg.edit_text("❌ Не удалось распознать. Попробуй другой фрагмент.")
+        await msg.edit_text("❌ Не удалось распознать песню.")
         return
 
-    # 识别成功，展示信息 + 相似曲目
-    text = (
-        f"🎵 <b>{result['title']}</b>\n"
-        f"👤 {result['artist']}\n"
-    )
+    ctx.user_data["recognized"] = result
+    ctx.user_data["vid"] = vid
+
+    text = f"🎵 <b>{result['title']}</b>\n👤 {result['artist']}"
+    kb = [[InlineKeyboardButton("⬇️ Скачать оригинал (MP3)", callback_data=f"dl_{vid}")]]
     if result.get("shazam_url"):
-        text += f"🔗 <a href='{result['shazam_url']}'>Shazam</a>\n"
+        kb.append([InlineKeyboardButton("🔗 Shazam", url=result["shazam_url"])])
 
-    similar = await search_similar_tracks(result["title"], result["artist"])
-    kb = []
-    if similar:
-        text += "\n<b>Похожие / оригинал:</b>"
-        for s in similar[:5]:
-            label = f"{s['title']} — {s['artist']}"
-            if s.get("apple_url"):
-                kb.append([InlineKeyboardButton(label, url=s["apple_url"])])
-            else:
-                kb.append([InlineKeyboardButton(label, callback_data="noop")])
+    await msg.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
-    # 如果识别出的就是原版，提供「下载 этот трек」提示
-    kb.append([InlineKeyboardButton("🎧 Это оригинал", callback_data="noop")])
 
-    await msg.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb) if kb else None)
-    cleanup(audio)
+async def handle_download_original(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
 
-async def noop(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await update.callback_query.answer()
+    result = ctx.user_data.get("recognized")
+    vid = q.data.replace("dl_", "")
+    if not result:
+        await q.answer("Нет данных для скачивания.", show_alert=True)
+        return
 
-# ========== 启动 ==========
+    await q.edit_message_text(f"⏳ Скачиваю «{result['title']}»...")
+
+    out = await asyncio.to_thread(
+        download_track, result["title"], result["artist"], TEMP_DIR, vid
+    )
+    if not out:
+        await q.edit_message_text("❌ Не удалось найти/скачать трек.")
+        return
+
+    with open(out, "rb") as f:
+        await q.message.reply_audio(
+            audio=f,
+            caption=f"🎵 {result['title']} — {result['artist']}",
+        )
+    cleanup(out)
+    try:
+        await q.delete_message()
+    except Exception:
+        pass
+
+
+# ========== Запуск ==========
 
 def main():
     os.makedirs(TEMP_DIR, exist_ok=True)
@@ -290,10 +318,11 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_format, pattern=r"^fmt_"))
     app.add_handler(CallbackQueryHandler(handle_audio, pattern=r"^audio_"))
     app.add_handler(CallbackQueryHandler(handle_find, pattern=r"^find_"))
-    app.add_handler(CallbackQueryHandler(noop, pattern=r"^noop$"))
+    app.add_handler(CallbackQueryHandler(handle_download_original, pattern=r"^dl_"))
 
     logger.info("Bot starting...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
+
 
 if __name__ == "__main__":
     main()
