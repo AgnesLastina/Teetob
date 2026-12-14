@@ -24,11 +24,9 @@ TIKTOK_REGEX = re.compile(
     r"(https?://(?:www\.)?(?:tiktok\.com|vt\.tiktok\.com|vm\.tiktok\.com)/[^\s]+)"
 )
 
-
 def extract_url(text: str) -> str | None:
     m = TIKTOK_REGEX.search(text)
     return m.group(0) if m else None
-
 
 def download_video(url: str, out: str) -> bool:
     try:
@@ -45,7 +43,6 @@ def download_video(url: str, out: str) -> bool:
     except Exception as e:
         logger.exception("download failed: %s", e)
         return False
-
 
 def process_format(inp: str, out: str, fmt: str) -> bool:
     if fmt == "original":
@@ -78,7 +75,6 @@ def process_format(inp: str, out: str, fmt: str) -> bool:
         logger.exception("format failed: %s", e)
         return False
 
-
 def extract_audio(video: str, audio: str) -> bool:
     try:
         r = subprocess.run(
@@ -90,12 +86,11 @@ def extract_audio(video: str, audio: str) -> bool:
     except Exception:
         return False
 
-
-def download_track(title: str, artist: str, out_dir: str, vid: str) -> str | None:
-    """Скачивает оригинал трека через yt-dlp (YouTube, fallback SoundCloud).
-    Возвращает путь к mp3 или None."""
+def download_track(title: str, artist: str, out_path: str) -> bool:
+    """Ищет и скачивает оригинал песни через yt-dlp (YouTube -> SoundCloud)"""
     query = f"{title} {artist} audio"
-    out_template = os.path.join(out_dir, f"{vid}_orig.%(ext)s")
+    # Убираем старое расширение для шаблона
+    base_out = os.path.splitext(out_path)[0] + ".%(ext)s"
 
     for source in ("ytsearch1:", "scsearch1:"):
         try:
@@ -105,19 +100,16 @@ def download_track(title: str, artist: str, out_dir: str, vid: str) -> str | Non
                     "-f", "bestaudio/best",
                     "-x", "--audio-format", "mp3", "--audio-quality", "0",
                     "--embed-metadata",
-                    "-o", out_template,
+                    "-o", base_out,
                     f"{source}{query}",
                 ],
                 capture_output=True, text=True, timeout=180,
             )
-            if r.returncode == 0:
-                candidate = os.path.join(out_dir, f"{vid}_orig.mp3")
-                if os.path.exists(candidate):
-                    return candidate
+            if r.returncode == 0 and os.path.exists(out_path):
+                return True
         except Exception as e:
             logger.warning("download_track %s failed: %s", source, e)
-    return None
-
+    return False
 
 def cleanup(*paths):
     for p in paths:
@@ -126,9 +118,6 @@ def cleanup(*paths):
                 os.remove(p)
         except OSError:
             pass
-
-
-# ========== Распознавание ==========
 
 async def recognize_song(audio_path: str) -> dict | None:
     try:
@@ -146,17 +135,13 @@ async def recognize_song(audio_path: str) -> dict | None:
         logger.warning("shazam failed: %s", e)
         return None
 
-
 # ========== Обработчики ==========
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "👋 Отправь ссылку на TikTok.\n"
-        "Выбери формат: 9:16 / 1:1 / оригинал.\n"
-        "Под видео — «🎵 Скачать аудио», затем «🔍 Найти песню», "
-        "затем «⬇️ Скачать оригинал MP3»."
+        "Выбери формат: 9:16 / 1:1 / оригинал."
     )
-
 
 async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     url = extract_url(update.message.text or "")
@@ -172,7 +157,6 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         InlineKeyboardButton("Оригинал", callback_data="fmt_original"),
     ]]
     await update.message.reply_text("Выбери формат:", reply_markup=InlineKeyboardMarkup(kb))
-
 
 async def handle_format(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -214,7 +198,6 @@ async def handle_format(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
 
-
 async def handle_audio(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
@@ -246,7 +229,6 @@ async def handle_audio(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
 
-
 async def handle_find(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
@@ -268,13 +250,19 @@ async def handle_find(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data["recognized"] = result
     ctx.user_data["vid"] = vid
 
-    text = f"🎵 <b>{result['title']}</b>\n👤 {result['artist']}"
-    kb = [[InlineKeyboardButton("⬇️ Скачать оригинал (MP3)", callback_data=f"dl_{vid}")]]
+    title = result["title"]
+    artist = result["artist"]
+
+    text = f"🎵 <b>{title}</b>\n👤 {artist}"
+
+    # Кнопка с названием песни — при нажатии скачивает трек!
+    kb = [
+        [InlineKeyboardButton(f"⬇️ {title} — {artist}", callback_data=f"dl_{vid}")],
+    ]
     if result.get("shazam_url"):
-        kb.append([InlineKeyboardButton("🔗 Shazam", url=result["shazam_url"])])
+        kb.append([InlineKeyboardButton("🔗 Открыть в Shazam", url=result["shazam_url"])])
 
     await msg.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
-
 
 async def handle_download_original(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -286,26 +274,26 @@ async def handle_download_original(update: Update, ctx: ContextTypes.DEFAULT_TYP
         await q.answer("Нет данных для скачивания.", show_alert=True)
         return
 
-    await q.edit_message_text(f"⏳ Скачиваю «{result['title']}»...")
+    title = result["title"]
+    artist = result["artist"]
+    await q.edit_message_text(f"⏳ Скачиваю оригинал: {title} — {artist}...")
 
-    out = await asyncio.to_thread(
-        download_track, result["title"], result["artist"], TEMP_DIR, vid
-    )
-    if not out:
-        await q.edit_message_text("❌ Не удалось найти/скачать трек.")
+    out_path = os.path.join(TEMP_DIR, f"{vid}_orig.mp3")
+    ok = await asyncio.to_thread(download_track, title, artist, out_path)
+    if not ok:
+        await q.edit_message_text("❌ Не удалось найти и скачать трек.")
         return
 
-    with open(out, "rb") as f:
+    with open(out_path, "rb") as f:
         await q.message.reply_audio(
             audio=f,
-            caption=f"🎵 {result['title']} — {result['artist']}",
+            caption=f"🎵 {title} — {artist}",
         )
-    cleanup(out)
+    cleanup(out_path)
     try:
         await q.delete_message()
     except Exception:
         pass
-
 
 # ========== Запуск ==========
 
@@ -322,7 +310,6 @@ def main():
 
     logger.info("Bot starting...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
-
 
 if __name__ == "__main__":
     main()
