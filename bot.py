@@ -75,7 +75,7 @@ def resolve_tiktok_url(url: str) -> str:
         try:
             r = subprocess.run(
                 ["curl", "-sIL", "-o", "/dev/null", "-w", "%{url_effective}", url],
-                capture_output=True, text=True, timeout=20
+                capture_output=True, text=True, timeout=30
             )
             if r.stdout:
                 return r.stdout.strip()
@@ -97,7 +97,7 @@ def detect_post_type(url: str) -> str:
     # Резервный вариант: проверяем метаданные через yt-dlp
     r = subprocess.run(
         ["yt-dlp", "--dump-json", "--no-warnings", "--no-playlist", full],
-        capture_output=True, text=True, timeout=60
+        capture_output=True, text=True, timeout=120
     )
     if r.returncode == 0:
         try:
@@ -110,7 +110,7 @@ def detect_post_type(url: str) -> str:
     return "unknown"
 
 
-def run_cmd(cmd: list[str], timeout: int = 300) -> tuple[bool, str]:
+def run_cmd(cmd: list[str], timeout: int = 900) -> tuple[bool, str]:
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         if r.returncode != 0:
@@ -129,14 +129,17 @@ def download_video(url: str, out: str) -> bool:
         "--add-header",
         "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
-        "--socket-timeout", "30", "--retries", "3",
+        "--socket-timeout", "60", "--retries", "3",
     ]
     formats = [
         "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
         "best", "worst",
     ]
     for fmt in formats:
-        ok, _ = run_cmd(common + ["-f", fmt, "--merge-output-format", "mp4", "-o", base_out, url])
+        ok, _ = run_cmd(
+            common + ["-f", fmt, "--merge-output-format", "mp4", "-o", base_out, url],
+            timeout=240,
+        )
         if ok:
             if os.path.exists(out) and os.path.getsize(out) > 0:
                 return True
@@ -152,7 +155,7 @@ async def download_photos_tikwm(url: str, out_dir: str) -> list[str]:
     """Скачивание фото-поста через tikwm API."""
     os.makedirs(out_dir, exist_ok=True)
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with httpx.AsyncClient(timeout=60) as client:
             r = await client.post("https://www.tikwm.com/api/", data={"url": url, "hd": "1"})
             data = r.json()
     except Exception as e:
@@ -168,7 +171,7 @@ async def download_photos_tikwm(url: str, out_dir: str) -> list[str]:
         images = data.get("data", {}).get("image_post_info", {}).get("images", [])
 
     paths = []
-    async with httpx.AsyncClient(timeout=60) as client:
+    async with httpx.AsyncClient(timeout=120) as client:
         for i, img_url in enumerate(images):
             try:
                 if not img_url.startswith("http"):
@@ -187,7 +190,7 @@ async def download_photos_tikwm(url: str, out_dir: str) -> list[str]:
 def process_format(inp: str, out: str, fmt: str) -> bool:
     if fmt == "original":
         try:
-            subprocess.run(["cp", inp, out], check=True, timeout=30)
+            subprocess.run(["cp", inp, out], check=True, timeout=60)
             return os.path.exists(out) and os.path.getsize(out) > 0
         except Exception:
             return False
@@ -204,8 +207,9 @@ def process_format(inp: str, out: str, fmt: str) -> bool:
     ok, _ = run_cmd([
         "ffmpeg", "-y", "-i", inp, "-vf", vf,
         "-c:v", "libx264", "-preset", "fast", "-crf", "23",
+        "-threads", "2",
         "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out,
-    ])
+    ], timeout=900)
     return ok and os.path.exists(out) and os.path.getsize(out) > 0
 
 
@@ -213,7 +217,7 @@ def extract_audio(video: str, audio: str) -> bool:
     ok, _ = run_cmd([
         "ffmpeg", "-y", "-i", video, "-vn",
         "-acodec", "libmp3lame", "-q:a", "2", audio,
-    ])
+    ], timeout=600)
     return ok and os.path.exists(audio) and os.path.getsize(audio) > 0
 
 
@@ -240,11 +244,11 @@ def download_track_multi(title: str, artist: str, out_path: str) -> bool:
     for prefix, q in queries:
         ok, _ = run_cmd([
             "yt-dlp", "--no-playlist", "--no-warnings",
-            "--socket-timeout", "30", "--retries", "2",
+            "--socket-timeout", "60", "--retries", "2",
             "-f", "bestaudio/best", "-x", "--audio-format", "mp3",
             "--audio-quality", "0", "--embed-metadata",
             "-o", base_out, f"{prefix}{q}",
-        ], timeout=120)
+        ], timeout=180)
         if ok and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
             logger.info("Track via yt-dlp: %s%s", prefix, q)
             return True
@@ -282,7 +286,7 @@ def download_track_multi(title: str, artist: str, out_path: str) -> bool:
                             ok, _ = run_cmd([
                                 "ffmpeg", "-y", "-i", downloaded,
                                 "-vn", "-acodec", "libmp3lame", "-q:a", "2", out_path,
-                            ])
+                            ], timeout=300)
                             if not ok:
                                 continue
                         if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
@@ -591,6 +595,8 @@ def main():
     app = (
         Application.builder()
         .token(BOT_TOKEN)
+        .connect_timeout(30)
+        .read_timeout(30)
         .post_init(post_init)
         .build()
     )
