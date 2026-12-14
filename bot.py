@@ -5,8 +5,9 @@ import tempfile
 import asyncio
 import logging
 import shutil
+import json
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 from telegram.ext import (
     Application, CommandHandler, MessageHandler,
     CallbackQueryHandler, filters, ContextTypes,
@@ -28,11 +29,52 @@ TIKTOK_REGEX = re.compile(
     r"(https?://(?:www\.|vm\.|vt\.)?tiktok\.com/[^\s]+)"
 )
 
+# ================= Глобальная очередь =================
+
+request_queue: asyncio.Queue = asyncio.Queue()
+worker_task: asyncio.Task | None = None
+
+
+async def queue_worker(app: Application):
+    """Единственный воркер: обрабатывает запросы строго по очереди."""
+    while True:
+        job = await request_queue.get()
+        try:
+            await job(app)
+        except Exception as e:
+            logger.exception("Queue job failed: %s", e)
+        finally:
+            request_queue.task_done()
+
+
+def enqueue(coro_func, *args):
+    """Кладёт задачу в очередь. Возвращает Future, чтобы можно было дождаться."""
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+
+    async def wrapper(app):
+        try:
+            result = await coro_func(*args)
+            if not fut.done():
+                fut.set_result(result)
+        except Exception as e:
+            if not fut.done():
+                fut.set_exception(e)
+
+    request_queue.put_nowait(wrapper)
+    return fut
+
+
 # ================= Утилиты =================
 
 def extract_url(text: str) -> str | None:
     m = TIKTOK_REGEX.search(text)
     return m.group(0) if m else None
+
+
+def is_photo_post(url: str) -> bool:
+    """Фото-пост TikTok: ссылка содержит /photo/."""
+    return "/photo/" in url
 
 
 def run_cmd(cmd: list[str], timeout: int = 300) -> tuple[bool, str]:
@@ -47,23 +89,18 @@ def run_cmd(cmd: list[str], timeout: int = 300) -> tuple[bool, str]:
 
 
 def download_video(url: str, out: str) -> bool:
-    """Скачивание видео TikTok с несколькими попытками."""
     base_out = os.path.splitext(out)[0] + ".%(ext)s"
     common = [
-        "yt-dlp",
-        "--no-playlist",
-        "--no-warnings",
+        "yt-dlp", "--no-playlist", "--no-warnings",
         "--referer", "https://www.tiktok.com/",
         "--add-header",
         "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
-        "--socket-timeout", "30",
-        "--retries", "3",
+        "--socket-timeout", "30", "--retries", "3",
     ]
     formats = [
         "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-        "best",
-        "worst",
+        "best", "worst",
     ]
     for fmt in formats:
         ok, _ = run_cmd(
@@ -78,6 +115,37 @@ def download_video(url: str, out: str) -> bool:
                     os.replace(cand, out)
                     return True
     return False
+
+
+def download_photos(url: str, out_dir: str) -> list[str]:
+    """
+    Скачивание фото/слайдшоу TikTok.
+    Возвращает список путей к изображениям (в порядке слайдов).
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    base_out = os.path.join(out_dir, "%(playlist_index)s.%(ext)s")
+
+    # yt-dlp умеет скачивать фото-посты TikTok как изображения
+    ok, _ = run_cmd([
+        "yt-dlp",
+        "--no-playlist", "--no-warnings",
+        "--referer", "https://www.tiktok.com/",
+        "--add-header",
+        "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+        "--socket-timeout", "30",
+        "-o", base_out,
+        url,
+    ])
+
+    photos = []
+    if os.path.isdir(out_dir):
+        for f in sorted(os.listdir(out_dir)):
+            full = os.path.join(out_dir, f)
+            if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp")) and os.path.getsize(full) > 0:
+                photos.append(full)
+
+    return photos
 
 
 def process_format(inp: str, out: str, fmt: str) -> bool:
@@ -113,7 +181,7 @@ def extract_audio(video: str, audio: str) -> bool:
     return ok and os.path.exists(audio) and os.path.getsize(audio) > 0
 
 
-def _clean_track_dir(path: str):
+def _clean_dir(path: str):
     try:
         if os.path.isdir(path):
             shutil.rmtree(path, ignore_errors=True)
@@ -122,14 +190,7 @@ def _clean_track_dir(path: str):
 
 
 def download_track_multi(title: str, artist: str, out_path: str) -> bool:
-    """
-    Многоисточниковый поиск и скачивание оригинального трека:
-    1) yt-dlp: YouTube / YouTube Music / SoundCloud / VK
-    2) musicdl: NetEase, QQ Music, Kugou, Kuwo
-    """
     base_out = os.path.splitext(out_path)[0] + ".%(ext)s"
-
-    # ---------- 1. yt-dlp: много вариантов запросов ----------
     queries = [
         ("ytsearch1:", f"{title} {artist}"),
         ("ytsearch1:", f"{artist} {title} official audio"),
@@ -140,55 +201,40 @@ def download_track_multi(title: str, artist: str, out_path: str) -> bool:
         ("scsearch1:", f"{title} {artist}"),
         ("scsearch1:", f"{artist} {title}"),
     ]
-
     for prefix, q in queries:
         ok, _ = run_cmd([
-            "yt-dlp",
-            "--no-playlist", "--no-warnings",
+            "yt-dlp", "--no-playlist", "--no-warnings",
             "--socket-timeout", "30", "--retries", "2",
             "-f", "bestaudio/best",
             "-x", "--audio-format", "mp3", "--audio-quality", "0",
-            "--embed-metadata",
-            "-o", base_out,
+            "--embed-metadata", "-o", base_out,
             f"{prefix}{q}",
         ], timeout=120)
         if ok and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-            logger.info("Track downloaded via yt-dlp: %s%s", prefix, q)
+            logger.info("Track via yt-dlp: %s%s", prefix, q)
             return True
-        logger.warning("yt-dlp failed: %s%s", prefix, q)
 
-    # ---------- 2. musicdl: китайские/азиатские платформы ----------
     try:
         import musicdl
-    except Exception as e:
-        logger.warning("musicdl import failed: %s", e)
+    except Exception:
         return False
 
     try:
-        # musicdl API может отличаться между версиями; пробуем оба варианта
-        client = None
-        sources = [
-            "NeteaseMusicClient",
-            "QQMusicClient",
-            "KugouMusicClient",
-            "KuwoMusicClient",
-        ]
+        sources = ["NeteaseMusicClient", "QQMusicClient",
+                   "KugouMusicClient", "KuwoMusicClient"]
         try:
             client = musicdl.MusicClient(music_sources=sources)
         except Exception:
             client = musicdl.MusicClient()
 
-        search_results = client.search(keyword=f"{title} {artist}")
-
-        # search_results обычно dict: source_name -> list[SongInfo]
-        for source_name, song_list in search_results.items():
+        results = client.search(keyword=f"{title} {artist}")
+        for source_name, song_list in results.items():
             if not song_list:
                 continue
             for song in song_list[:2]:
                 tmp_dir = tempfile.mkdtemp(prefix="musicdl_", dir=TEMP_DIR)
                 try:
                     client.download(song, savedir=tmp_dir)
-                    # Ищем скачанный mp3
                     downloaded = None
                     for f in os.listdir(tmp_dir):
                         if f.lower().endswith((".mp3", ".m4a", ".flac")):
@@ -198,23 +244,19 @@ def download_track_multi(title: str, artist: str, out_path: str) -> bool:
                         if downloaded.lower().endswith(".mp3"):
                             shutil.move(downloaded, out_path)
                         else:
-                            # Конвертируем в mp3
                             ok, _ = run_cmd([
                                 "ffmpeg", "-y", "-i", downloaded,
-                                "-vn", "-acodec", "libmp3lame", "-q:a", "2",
-                                out_path,
+                                "-vn", "-acodec", "libmp3lame", "-q:a", "2", out_path,
                             ])
                             if not ok:
-                                _clean_track_dir(tmp_dir)
                                 continue
                         if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-                            logger.info("Track downloaded via musicdl: %s", source_name)
-                            _clean_track_dir(tmp_dir)
+                            logger.info("Track via musicdl: %s", source_name)
                             return True
                 except Exception as e:
                     logger.warning("musicdl download failed (%s): %s", source_name, e)
                 finally:
-                    _clean_track_dir(tmp_dir)
+                    _clean_dir(tmp_dir)
     except Exception as e:
         logger.warning("musicdl search failed: %s", e)
 
@@ -251,10 +293,10 @@ async def recognize_song(audio_path: str) -> dict | None:
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "👋 Отправь ссылку на TikTok.\n"
-        "Выбери формат: 9:16 / 1:1 / оригинал.\n"
-        "Под видео — «🎵 Скачать аудио», затем «🔍 Найти песню» "
-        "и «⬇️ Скачать оригинал»."
+        "👋 Отправь ссылку на TikTok (видео или фото).\n"
+        "Для видео: выбери формат (9:16 / 1:1 / оригинал).\n"
+        "Для фото: бот пришлёт все изображения.\n"
+        "Запросы обрабатываются по очереди."
     )
 
 
@@ -265,6 +307,18 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("Отправь ссылку на TikTok.")
         return
 
+    # Фото-пост — сразу ставим в очередь на скачивание фото
+    if is_photo_post(url):
+        msg = await update.message.reply_text("🖼 Фото-пост обнаружен. Добавляю в очередь...")
+        fut = enqueue(process_photo_post, update, ctx, url, msg)
+        try:
+            await fut
+        except Exception as e:
+            logger.exception("photo post failed: %s", e)
+            await msg.edit_text("❌ Ошибка при скачивании фото.")
+        return
+
+    # Видео — показываем выбор формата
     ctx.user_data["url"] = url
     kb = [[
         InlineKeyboardButton("9:16", callback_data="fmt_9:16"),
@@ -272,6 +326,52 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         InlineKeyboardButton("Оригинал", callback_data="fmt_original"),
     ]]
     await update.message.reply_text("Выбери формат:", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def process_photo_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE,
+                              url: str, status_msg):
+    """Скачивание фото-поста (выполняется в очереди)."""
+    vid = str(abs(hash(url)))
+    out_dir = os.path.join(TEMP_DIR, f"{vid}_photos")
+    _clean_dir(out_dir)
+
+    await status_msg.edit_text("⏳ Скачиваю фото...")
+    photos = await asyncio.to_thread(download_photos, url, out_dir)
+
+    if not photos:
+        _clean_dir(out_dir)
+        await status_msg.edit_text(
+            "❌ Не удалось скачать фото. Возможно, пост приватный или ссылка недействительна."
+        )
+        return
+
+    await status_msg.edit_text(f"📤 Отправляю {len(photos)} фото...")
+
+    # Отправляем альбомом (до 10 фото за раз)
+    try:
+        if len(photos) <= 10:
+            media = [InputMediaPhoto(open(p, "rb")) for p in photos]
+            await update.message.reply_media_group(media=media)
+        else:
+            for i in range(0, len(photos), 10):
+                batch = photos[i:i + 10]
+                media = [InputMediaPhoto(open(p, "rb")) for p in batch]
+                await update.message.reply_media_group(media=media)
+    except Exception as e:
+        logger.exception("send photos failed: %s", e)
+        # fallback: отправляем по одному
+        for p in photos:
+            try:
+                with open(p, "rb") as f:
+                    await update.message.reply_photo(photo=f)
+            except Exception:
+                pass
+
+    _clean_dir(out_dir)
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
 
 
 async def handle_format(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -283,27 +383,40 @@ async def handle_format(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     fmt = q.data.replace("fmt_", "")
-    await q.edit_message_text(f"⏳ Скачиваю ({fmt})...")
+    msg = await q.edit_message_text(f"⏳ В очереди: скачиваю ({fmt})...")
 
+    fut = enqueue(process_video, update, ctx, url, fmt, msg)
+    try:
+        await fut
+    except Exception as e:
+        logger.exception("video process failed: %s", e)
+        await msg.edit_text("❌ Ошибка при обработке видео.")
+
+
+async def process_video(update: Update, ctx: ContextTypes.DEFAULT_TYPE,
+                        url: str, fmt: str, status_msg):
+    """Скачивание и обработка видео (выполняется в очереди)."""
     vid = str(abs(hash(url + fmt)))
     raw = os.path.join(TEMP_DIR, f"{vid}_raw.mp4")
     final = os.path.join(TEMP_DIR, f"{vid}_final.mp4")
 
+    await status_msg.edit_text(f"⏳ Скачиваю видео ({fmt})...")
+
     if not await asyncio.to_thread(download_video, url, raw):
         cleanup(raw)
-        await q.edit_message_text("❌ Не удалось скачать видео. Возможно, TikTok ограничил доступ.")
+        await status_msg.edit_text("❌ Не удалось скачать видео.")
         return
 
     if not await asyncio.to_thread(process_format, raw, final, fmt):
         cleanup(raw, final)
-        await q.edit_message_text("❌ Ошибка обработки видео.")
+        await status_msg.edit_text("❌ Ошибка обработки видео.")
         return
 
     ctx.user_data["vid"] = vid
     kb = [[InlineKeyboardButton("🎵 Скачать аудио", callback_data=f"audio_{vid}")]]
     try:
         with open(final, "rb") as f:
-            await q.message.reply_video(
+            await status_msg.reply_video(
                 video=f,
                 caption=f"✅ Готово ({fmt})",
                 reply_markup=InlineKeyboardMarkup(kb),
@@ -311,13 +424,13 @@ async def handle_format(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             )
     except Exception as e:
         logger.exception("send video failed: %s", e)
-        await q.edit_message_text("❌ Не удалось отправить видео (возможно, >50 МБ).")
+        await status_msg.edit_text("❌ Не удалось отправить видео.")
         cleanup(raw, final)
         return
 
     cleanup(raw)
     try:
-        await q.delete_message()
+        await status_msg.delete()
     except Exception:
         pass
 
@@ -404,20 +517,15 @@ async def handle_download_original(update: Update, ctx: ContextTypes.DEFAULT_TYP
 
     title = result["title"]
     artist = result["artist"]
-    await q.edit_message_text(
-        f"⏳ Ищу и скачиваю:\n<b>{title} — {artist}</b>\n"
-        f"Источники: YouTube, YT Music, SoundCloud, NetEase, QQ, Kugou, Kuwo...",
+    msg = await q.edit_message_text(
+        f"⏳ В очереди: ищу и скачиваю\n<b>{title} — {artist}</b>",
         parse_mode="HTML",
     )
 
     out_path = os.path.join(TEMP_DIR, f"{vid}_orig.mp3")
     ok = await asyncio.to_thread(download_track_multi, title, artist, out_path)
     if not ok:
-        await q.edit_message_text(
-            "❌ Не удалось найти трек ни в одном источнике.\n"
-            "Возможные причины: трек удалён/приватный, заблокирован для вашего IP "
-            "или отсутствует в публичных каталогах."
-        )
+        await msg.edit_text("❌ Не удалось найти трек ни в одном источнике.")
         return
 
     try:
@@ -428,21 +536,32 @@ async def handle_download_original(update: Update, ctx: ContextTypes.DEFAULT_TYP
             )
     except Exception as e:
         logger.exception("send track failed: %s", e)
-        await q.edit_message_text("❌ Не удалось отправить трек.")
+        await msg.edit_text("❌ Не удалось отправить трек.")
         return
 
     cleanup(out_path)
     try:
-        await q.delete_message()
+        await msg.delete()
     except Exception:
         pass
 
 
 # ================= Запуск =================
 
+async def post_init(app: Application):
+    global worker_task
+    worker_task = asyncio.create_task(queue_worker(app))
+    logger.info("Queue worker started.")
+
+
 def main():
     os.makedirs(TEMP_DIR, exist_ok=True)
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(post_init)
+        .build()
+    )
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
