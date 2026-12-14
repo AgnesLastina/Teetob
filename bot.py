@@ -69,6 +69,47 @@ def extract_url(text: str) -> str | None:
     return m.group(0) if m else None
 
 
+def resolve_tiktok_url(url: str) -> str:
+    """Разрешает короткую ссылку vt.tiktok.com/vm.tiktok.com в полный URL."""
+    if "vt.tiktok.com" in url or "vm.tiktok.com" in url:
+        try:
+            r = subprocess.run(
+                ["curl", "-sIL", "-o", "/dev/null", "-w", "%{url_effective}", url],
+                capture_output=True, text=True, timeout=20
+            )
+            if r.stdout:
+                return r.stdout.strip()
+        except Exception as e:
+            logger.warning("resolve_tiktok_url failed: %s", e)
+    return url
+
+
+def detect_post_type(url: str) -> str:
+    """Определяет тип поста: 'photo' или 'video'."""
+    full = resolve_tiktok_url(url)
+    logger.info("Resolved URL: %s", full)
+
+    if "/photo/" in full:
+        return "photo"
+    if "/video/" in full:
+        return "video"
+
+    # Резервный вариант: проверяем метаданные через yt-dlp
+    r = subprocess.run(
+        ["yt-dlp", "--dump-json", "--no-warnings", "--no-playlist", full],
+        capture_output=True, text=True, timeout=60
+    )
+    if r.returncode == 0:
+        try:
+            info = json.loads(r.stdout)
+            formats = info.get("formats", [])
+            has_video = any(f.get("vcodec") not in (None, "none") for f in formats)
+            return "video" if has_video else "photo"
+        except Exception:
+            pass
+    return "unknown"
+
+
 def run_cmd(cmd: list[str], timeout: int = 300) -> tuple[bool, str]:
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -78,27 +119,6 @@ def run_cmd(cmd: list[str], timeout: int = 300) -> tuple[bool, str]:
     except Exception as e:
         logger.exception("CMD EXCEPTION: %s", e)
         return False, str(e)
-
-
-def detect_post_type(url: str) -> str:
-    """Определяет тип поста через yt-dlp --dump-json."""
-    r = subprocess.run(
-        ["yt-dlp", "--dump-json", "--no-warnings", "--no-playlist", url],
-        capture_output=True, text=True, timeout=60
-    )
-    if r.returncode != 0:
-        return "unknown"
-    try:
-        info = json.loads(r.stdout)
-    except Exception:
-        return "unknown"
-
-    if info.get("_type") == "playlist" and info.get("entries"):
-        return "photo"
-
-    formats = info.get("formats", [])
-    has_video = any(f.get("vcodec") not in (None, "none") for f in formats)
-    return "video" if has_video else "photo"
 
 
 def download_video(url: str, out: str) -> bool:
@@ -151,6 +171,8 @@ async def download_photos_tikwm(url: str, out_dir: str) -> list[str]:
     async with httpx.AsyncClient(timeout=60) as client:
         for i, img_url in enumerate(images):
             try:
+                if not img_url.startswith("http"):
+                    img_url = "https://www.tikwm.com" + img_url
                 resp = await client.get(img_url)
                 if resp.status_code == 200 and resp.content:
                     path = os.path.join(out_dir, f"{i+1:02d}.jpg")
