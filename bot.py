@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import asyncio
 import logging
+import shutil
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -24,7 +25,7 @@ if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN not set")
 
 TIKTOK_REGEX = re.compile(
-    r"(https?://(?:www\.|vm\.|vt\.)?tiktok\.com/[^\s]+|https?://vt\.tiktok\.com/[^\s]+)"
+    r"(https?://(?:www\.|vm\.|vt\.)?tiktok\.com/[^\s]+)"
 )
 
 # ================= Утилиты =================
@@ -35,7 +36,6 @@ def extract_url(text: str) -> str | None:
 
 
 def run_cmd(cmd: list[str], timeout: int = 300) -> tuple[bool, str]:
-    """Запуск внешней команды с логом ошибок."""
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         if r.returncode != 0:
@@ -47,14 +47,16 @@ def run_cmd(cmd: list[str], timeout: int = 300) -> tuple[bool, str]:
 
 
 def download_video(url: str, out: str) -> bool:
-    """Скачивание видео TikTok с обходом блокировок."""
+    """Скачивание видео TikTok с несколькими попытками."""
     base_out = os.path.splitext(out)[0] + ".%(ext)s"
     common = [
         "yt-dlp",
         "--no-playlist",
         "--no-warnings",
         "--referer", "https://www.tiktok.com/",
-        "--add-header", "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+        "--add-header",
+        "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
         "--socket-timeout", "30",
         "--retries", "3",
     ]
@@ -64,15 +66,16 @@ def download_video(url: str, out: str) -> bool:
         "worst",
     ]
     for fmt in formats:
-        ok, _ = run_cmd(common + ["-f", fmt, "--merge-output-format", "mp4", "-o", base_out, url])
+        ok, _ = run_cmd(
+            common + ["-f", fmt, "--merge-output-format", "mp4", "-o", base_out, url]
+        )
         if ok:
             if os.path.exists(out) and os.path.getsize(out) > 0:
                 return True
-            # yt-dlp мог сохранить с другим расширением
             for ext in ("mp4", "webm", "mkv"):
-                candidate = os.path.splitext(out)[0] + f".{ext}"
-                if os.path.exists(candidate) and os.path.getsize(candidate) > 0:
-                    os.replace(candidate, out)
+                cand = os.path.splitext(out)[0] + f".{ext}"
+                if os.path.exists(cand) and os.path.getsize(cand) > 0:
+                    os.replace(cand, out)
                     return True
     return False
 
@@ -110,16 +113,32 @@ def extract_audio(video: str, audio: str) -> bool:
     return ok and os.path.exists(audio) and os.path.getsize(audio) > 0
 
 
-def download_track(title: str, artist: str, out_path: str) -> bool:
-    """Скачивание оригинального трека через несколько поисковых стратегий."""
+def _clean_track_dir(path: str):
+    try:
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def download_track_multi(title: str, artist: str, out_path: str) -> bool:
+    """
+    Многоисточниковый поиск и скачивание оригинального трека:
+    1) yt-dlp: YouTube / YouTube Music / SoundCloud / VK
+    2) musicdl: NetEase, QQ Music, Kugou, Kuwo
+    """
     base_out = os.path.splitext(out_path)[0] + ".%(ext)s"
+
+    # ---------- 1. yt-dlp: много вариантов запросов ----------
     queries = [
         ("ytsearch1:", f"{title} {artist}"),
-        ("ytsearch1:", f"{artist} {title}"),
+        ("ytsearch1:", f"{artist} {title} official audio"),
+        ("ytsearch1:", f"{title} {artist} lyrics"),
         ("ytsearch1:", f"{title} {artist} audio"),
         ("ytmsearch1:", f"{title} {artist}"),
         ("ytmsearch1:", f"{artist} {title}"),
         ("scsearch1:", f"{title} {artist}"),
+        ("scsearch1:", f"{artist} {title}"),
     ]
 
     for prefix, q in queries:
@@ -132,11 +151,73 @@ def download_track(title: str, artist: str, out_path: str) -> bool:
             "--embed-metadata",
             "-o", base_out,
             f"{prefix}{q}",
-        ])
+        ], timeout=120)
         if ok and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-            logger.info("Track downloaded via %s%s", prefix, q)
+            logger.info("Track downloaded via yt-dlp: %s%s", prefix, q)
             return True
-        logger.warning("Track search failed: %s%s", prefix, q)
+        logger.warning("yt-dlp failed: %s%s", prefix, q)
+
+    # ---------- 2. musicdl: китайские/азиатские платформы ----------
+    try:
+        import musicdl
+    except Exception as e:
+        logger.warning("musicdl import failed: %s", e)
+        return False
+
+    try:
+        # musicdl API может отличаться между версиями; пробуем оба варианта
+        client = None
+        sources = [
+            "NeteaseMusicClient",
+            "QQMusicClient",
+            "KugouMusicClient",
+            "KuwoMusicClient",
+        ]
+        try:
+            client = musicdl.MusicClient(music_sources=sources)
+        except Exception:
+            client = musicdl.MusicClient()
+
+        search_results = client.search(keyword=f"{title} {artist}")
+
+        # search_results обычно dict: source_name -> list[SongInfo]
+        for source_name, song_list in search_results.items():
+            if not song_list:
+                continue
+            for song in song_list[:2]:
+                tmp_dir = tempfile.mkdtemp(prefix="musicdl_", dir=TEMP_DIR)
+                try:
+                    client.download(song, savedir=tmp_dir)
+                    # Ищем скачанный mp3
+                    downloaded = None
+                    for f in os.listdir(tmp_dir):
+                        if f.lower().endswith((".mp3", ".m4a", ".flac")):
+                            downloaded = os.path.join(tmp_dir, f)
+                            break
+                    if downloaded and os.path.getsize(downloaded) > 0:
+                        if downloaded.lower().endswith(".mp3"):
+                            shutil.move(downloaded, out_path)
+                        else:
+                            # Конвертируем в mp3
+                            ok, _ = run_cmd([
+                                "ffmpeg", "-y", "-i", downloaded,
+                                "-vn", "-acodec", "libmp3lame", "-q:a", "2",
+                                out_path,
+                            ])
+                            if not ok:
+                                _clean_track_dir(tmp_dir)
+                                continue
+                        if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                            logger.info("Track downloaded via musicdl: %s", source_name)
+                            _clean_track_dir(tmp_dir)
+                            return True
+                except Exception as e:
+                    logger.warning("musicdl download failed (%s): %s", source_name, e)
+                finally:
+                    _clean_track_dir(tmp_dir)
+    except Exception as e:
+        logger.warning("musicdl search failed: %s", e)
+
     return False
 
 
@@ -172,7 +253,8 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "👋 Отправь ссылку на TikTok.\n"
         "Выбери формат: 9:16 / 1:1 / оригинал.\n"
-        "Под видео — «🎵 Скачать аудио», затем «🔍 Найти песню» и «⬇️ Скачать оригинал»."
+        "Под видео — «🎵 Скачать аудио», затем «🔍 Найти песню» "
+        "и «⬇️ Скачать оригинал»."
     )
 
 
@@ -322,14 +404,19 @@ async def handle_download_original(update: Update, ctx: ContextTypes.DEFAULT_TYP
 
     title = result["title"]
     artist = result["artist"]
-    await q.edit_message_text(f"⏳ Скачиваю: {title} — {artist}...")
+    await q.edit_message_text(
+        f"⏳ Ищу и скачиваю:\n<b>{title} — {artist}</b>\n"
+        f"Источники: YouTube, YT Music, SoundCloud, NetEase, QQ, Kugou, Kuwo...",
+        parse_mode="HTML",
+    )
 
     out_path = os.path.join(TEMP_DIR, f"{vid}_orig.mp3")
-    ok = await asyncio.to_thread(download_track, title, artist, out_path)
+    ok = await asyncio.to_thread(download_track_multi, title, artist, out_path)
     if not ok:
         await q.edit_message_text(
-            "❌ Не удалось найти трек на YouTube/SoundCloud.\n"
-            "Попробуйте позже или отправьте другой фрагмент."
+            "❌ Не удалось найти трек ни в одном источнике.\n"
+            "Возможные причины: трек удалён/приватный, заблокирован для вашего IP "
+            "или отсутствует в публичных каталогах."
         )
         return
 
