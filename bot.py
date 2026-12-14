@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 TEMP_DIR = os.getenv("TEMP_DIR", tempfile.gettempdir())
-MAX_WORKERS = int(os.getenv("MAX_WORKERS", "5"))  # Количество параллельных обработчиков
+MAX_WORKERS = int(os.getenv("MAX_WORKERS", "2"))  # Количество параллельных обработчиков
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN not set")
