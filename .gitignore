@@ -9,7 +9,6 @@ env/
 # Env
 .env
 .env.*
-!.env.example
 
 # Tmp
 *.mp4
@@ -23,3 +22,5 @@ env/
 # OS
 .DS_Store
 Thumbs.db
+
+.env*
