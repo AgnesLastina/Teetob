@@ -1,3 +1,4 @@
 python-telegram-bot==21.6
-yt-dlp==2024.12.13
+yt-dlp>=2025.01.01
 shazamio==0.7.0
+musicdl>=2.8.0
