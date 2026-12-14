@@ -1,19 +1,22 @@
+import asyncio
+import json
+import logging
 import os
 import re
+import shutil
 import subprocess
 import tempfile
-import asyncio
-import logging
-import shutil
-import json
 import httpx
-
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
-from telegram.ext import (
-    Application, CommandHandler, MessageHandler,
-    CallbackQueryHandler, filters, ContextTypes,
-)
 from shazamio import Shazam
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -23,26 +26,46 @@ logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 TEMP_DIR = os.getenv("TEMP_DIR", tempfile.gettempdir())
+MAX_WORKERS = int(os.getenv("MAX_WORKERS", "5"))  # Количество параллельных обработчиков
+
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN not set")
 
 TIKTOK_REGEX = re.compile(r"(https?://(?:www\.|vm\.|vt\.)?tiktok\.com/[^\s]+)")
 
-# ================= Очередь =================
+# ================= Очередь и пул воркеров =================
 
 request_queue: asyncio.Queue = asyncio.Queue()
-worker_task: asyncio.Task | None = None
+worker_tasks: list[asyncio.Task] = []
 
 
-async def queue_worker():
+async def queue_worker(worker_id: int):
+    logger.info("Worker #%d started", worker_id)
     while True:
         job = await request_queue.get()
         try:
             await job()
+        except asyncio.CancelledError:
+            break
         except Exception as e:
-            logger.exception("Queue job failed: %s", e)
+            logger.exception("Worker #%d: queue job failed: %s", worker_id, e)
         finally:
             request_queue.task_done()
+
+
+def start_workers(count: int = MAX_WORKERS):
+    """Запускает пул параллельных воркеров (вызывать при старте бота, например в post_init)."""
+    for i in range(count):
+        task = asyncio.create_task(queue_worker(i + 1))
+        worker_tasks.append(task)
+
+
+async def stop_workers():
+    """Корректно останавливает воркеры при выключении бота (вызывать в post_shutdown)."""
+    for task in worker_tasks:
+        task.cancel()
+    await asyncio.gather(*worker_tasks, return_exceptions=True)
+    worker_tasks.clear()
 
 
 def enqueue(coro_func, *args):
@@ -64,24 +87,33 @@ def enqueue(coro_func, *args):
 
 # ================= Утилиты =================
 
+
 def extract_url(text: str) -> str | None:
     m = TIKTOK_REGEX.search(text)
     return m.group(0) if m else None
 
 
-def resolve_tiktok_url(url: str) -> str:
-    """Разрешает короткую ссылку vt.tiktok.com/vm.tiktok.com в полный URL."""
+def _sync_resolve_tiktok_url(url: str) -> str:
+    """Синхронная функция для выполнения в отдельном потоке."""
+    try:
+        r = subprocess.run(
+            ["curl", "-sIL", "-o", "/dev/null", "-w", "%{url_effective}", url],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return r.stdout.strip() or url
+    except Exception as e:
+        logger.warning("Failed to resolve URL %s: %s", url, e)
+        return url
+
+
+async def resolve_tiktok_url(url: str) -> str:
+    """Асинхронно разрешает короткую ссылку в отдельном потоке, не блокируя бота."""
     if "vt.tiktok.com" in url or "vm.tiktok.com" in url:
-        try:
-            r = subprocess.run(
-                ["curl", "-sIL", "-o", "/dev/null", "-w", "%{url_effective}", url],
-                capture_output=True, text=True, timeout=20
-            )
-            if r.stdout:
-                return r.stdout.strip()
-        except Exception as e:
-            logger.warning("resolve_tiktok_url failed: %s", e)
+        return await asyncio.to_thread(_sync_resolve_tiktok_url, url)
     return url
+
 
 
 def detect_post_type(url: str) -> str:
@@ -530,7 +562,7 @@ async def handle_find(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     artist = result["artist"]
     text = f"🎵 <b>{title}</b>\n👤 {artist}"
 
-    kb = [[InlineKeyboardButton(f"⬇️ {title} — {artist}", callback_data=f"dl_{vid}")]]
+    kb = [[InlineKeyboardButton(f"⬇️ {title} - {artist}", callback_data=f"dl_{vid}")]]
     if result.get("shazam_url"):
         kb.append([InlineKeyboardButton("🔗 Shazam", url=result["shazam_url"])])
 
@@ -550,7 +582,7 @@ async def handle_download_original(update: Update, ctx: ContextTypes.DEFAULT_TYP
     title = result["title"]
     artist = result["artist"]
     msg = await q.edit_message_text(
-        f"⏳ В очереди: ищу и скачиваю\n<b>{title} — {artist}</b>",
+        f"⏳ В очереди: ищу и скачиваю\n<b>{title} - {artist}</b>",
         parse_mode="HTML",
     )
 
@@ -564,7 +596,7 @@ async def handle_download_original(update: Update, ctx: ContextTypes.DEFAULT_TYP
         with open(out_path, "rb") as f:
             await q.message.reply_audio(
                 audio=f,
-                caption=f"🎵 {title} — {artist}",
+                caption=f"🎵 {title} - {artist}",
             )
     except Exception as e:
         logger.exception("send track failed: %s", e)
@@ -580,10 +612,12 @@ async def handle_download_original(update: Update, ctx: ContextTypes.DEFAULT_TYP
 
 # ================= Запуск =================
 
-async def post_init(app: Application):
-    global worker_task
-    worker_task = asyncio.create_task(queue_worker())
-    logger.info("Queue worker started.")
+async def post_init(application: Application):
+    start_workers(MAX_WORKERS)
+
+
+async def post_shutdown(application: Application):
+    await stop_workers()
 
 
 def main():
@@ -592,8 +626,10 @@ def main():
         Application.builder()
         .token(BOT_TOKEN)
         .post_init(post_init)
+        .post_shutdown(post_shutdown)
         .build()
     )
+
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
